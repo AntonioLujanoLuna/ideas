@@ -641,3 +641,192 @@ Start with one EPP unless correct global in-flight state and index synchronizati
 Run matched **open-loop arrival-rate sweeps** as well as concurrency sweeps, with cold 4k–262k prompts, growing 10–30-turn coding-agent histories, GPU→CPU eviction, simultaneous sessions, and hot-session contention. Record measured cached tokens by tier, prefill/decode throughput, GPU/CPU residency, queue wait, p95/p99 TTFT, TPOT, completion goodput, per-developer fairness and per-router processing latency. More raw tokens/s or a higher cache-hit ratio alone is **not** success.
 
 **Bottom line:** the optimal near-term result may be **correct MTP/APC + three load-aware replicas + native local RAM cache**. Precise indexing/P2P must earn their additional ZMQ, transfer, operational and security complexity by performance measurements.
+
+
+## 13. December 8 follow-up: native CPU-tier routing on standalone llm-d-router v1.1.0
+
+**Status:** source-verified routing capabilities; proposed integration, not yet tested on the corporate fleet. This section refines §§10–12 rather than replacing their baseline, hybrid correctness and rollout gates.
+
+### 13.1 What has changed upstream
+
+The v1.1.0 router contains integration tests that feed endpoint notifications from real file discovery into the precise prefix producer. This resolves much of the standalone event-discovery uncertainty in §11.2. The setting `discoverPods: true` is historically named; on this release the producer consumes generic endpoint notifications, including file-discovered endpoints. Kubernetes is not needed for this particular mechanism.
+
+- With no per-entry override, the event socket is the discovered endpoint IP plus `socketPort + rankIndex`; replay and snapshot ports are offset similarly.
+- File inventory entries accept `rankIndex` or `zmqPort`. The latter selects an exact event port but currently disables replay and snapshot support for that entry. Prefer rank offsets for the shared H200 host.
+- The legacy gateway-bound `kvEventsConfig.zmqEndpoint` is explicitly deprecated in v1.1.0. It can simplify a live-only experiment but is not the recommended production transport. A central SUB socket needs correct publisher identity in topics and does not provide the per-replica recovery path.
+- Preserve the existing gateway, Envoy, separate H200 HTTP shims, file discovery, metrics extraction and optimized-baseline scheduling policy. No LMCache, Mooncake, Kubernetes, P2P transfer or shared tensor store is required for local CPU KV reuse.
+
+Pinned references: [file-discovery integration tests](https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/file_discovery_test.go), [subscriber extraction](https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/extractor.go), [producer and deprecated global socket](https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go). Pin the router image corresponding to this source tag and verify actual image version; do not assume the deployed version has these features.
+
+### 13.2 vLLM: configure native CPU offloading explicitly
+
+Keep existing model, precision, context, MTP and serving parameters. Replace simplified native offload flags with an explicit connector configuration (do not specify both configurations). Candidate H100 example for vLLM 0.32.0-compatible native offloading; verify the exact deployed version's CLI and connector schema before rollout:
+
+```bash
+--enable-prefix-caching \
+--kv-transfer-config '{
+  "kv_connector": "OffloadingConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "spec_name": "CPUOffloadingSpec",
+    "cpu_bytes_to_use": 85899345920,
+    "blocks_per_chunk": 1,
+    "eviction_policy": "lru",
+    "offload_prompt_only": true,
+    "self_describing_kv_events": true
+  }
+}'
+```
+
+| Replica | Initial CPU tier | cpu_bytes_to_use |
+| --- | ---: | ---: |
+| H100 | 80 GiB | 85899345920 |
+| H200-A | 64 GiB | 68719476736 |
+| H200-B | 64 GiB | 68719476736 |
+
+The two H200 allocations share a host and total 128 GiB. Measure host MemAvailable, RSS, pinned memory, NUMA locality, Podman/cgroup memory limits and swap before increasing. CPU offloading may copy blocks that are still in GPU cache, so the two capacities cannot be treated as strictly additive; a small CPU tier may largely mirror HBM. Compare `offload_prompt_only=false` separately to capture generated agent turns at the cost of more store traffic and CPU eviction.
+
+Enable ZMQ events separately. Example for H200-A, assuming the event topic convention is validated for the pinned engine/router and the local HTTP shim is the indexed identity:
+
+```bash
+--kv-events-config '{
+  "enable_kv_cache_events": true,
+  "publisher": "zmq",
+  "endpoint": "tcp://*:5556",
+  "replay_endpoint": "tcp://*:5559",
+  "buffer_steps": 10000,
+  "topic": "kv@127.0.0.1:18001@qwen"
+}'
+```
+
+Use the independent H200-B ports below. A self-describing CPU event requires both connector support and enabled event publication. The topic above is illustrative, not a universal required format: per-replica subscribers can derive identity from endpoint discovery, and the exact topic filter, model identifier and encoding must be verified against the pinned source. A bounded replay buffer cannot guarantee full reconstruction of a long-lived warm cache.
+
+References: [vLLM native offloading usage](https://github.com/vllm-project/vllm/blob/main/docs/features/kv_offloading_usage.md), [offloading partial-chunk correctness issue](https://github.com/vllm-project/vllm/issues/57159), [precise routing guide](https://github.com/llm-d/llm-d/blob/main/guides/precise-prefix-cache-routing/README.md).
+
+### 13.3 Standalone discovery and private transport
+
+Retain the HTTP topology in [the path-multiplexing companion](llm_d_path_multiplexed_vllm_replicas.md#13-december-8-follow-up-precise-event-transport). Example inventory (192.0.2.10 is a documentation address; replace with the reachable H100 IP):
+
+```yaml
+endpoints:
+  - name: h100
+    address: "192.0.2.10"
+    port: "9080"
+    rankIndex: 0
+    labels:
+      model: qwen
+  - name: h200-a
+    address: "127.0.0.1"
+    port: "18001"
+    rankIndex: 0
+    labels:
+      model: qwen
+  - name: h200-b
+    address: "127.0.0.1"
+    port: "18002"
+    rankIndex: 1
+    labels:
+      model: qwen
+```
+
+With base event port 5556 and replay 5559, EPP connects to H100-IP:5556/5559, gateway-loopback:5556/5559 for H200-A, and gateway-loopback:5557/5560 for H200-B. The loopback listeners are TCP shims/tunnels to the corresponding remote engine sockets, not HTTP path rewrites. The rank field only offsets discovery sockets here; no engine data parallelism is introduced. If the gateway and EPP do not share a network namespace, use a reachable private shim IP instead. Ensure rank metadata does not change model membership or other routing identity in the installed version.
+
+**Network gate:** if the only permitted remote transport is the existing HTTPS/HTTP listener on :9080, these proposed private TCP connections are not automatically possible. Obtain approved additional connectivity or a supported tunnel first. Do not send ZMQ traffic into the HTTP server or expose unrestricted cache-event ports publicly. The fallback is approximate affinity plus local native offload; this benefits from same-replica restores without authoritative tier residency.
+
+### 13.4 Candidate EPP configuration
+
+This preserves §10.2 data-layer wiring and the filter/scorer profile. Replace the approximate producer with token rendering and precise indexing; both inflight-load and affinity filter must reference the precise producer. Validate plugin names, dependency registration, actual model identity, render endpoint selection and block semantics against the pinned router and vLLM images. The example uses the historical inline KV event config supported by v1.1.0; a separately configured kv-events-source is another option, but do not supply both `kvEventsSourceRef` and `kvEventsConfig`.
+
+```yaml
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+
+plugins:
+  - name: file-discovery
+    type: file-discovery
+    parameters:
+      path: /etc/epp/endpoints.yaml
+      watchFile: true
+  - name: metrics-source
+    type: metrics-data-source
+  - name: metrics-extractor
+    type: core-metrics-extractor
+  - type: endpoint-notification-source
+  - type: token-producer
+    parameters:
+      modelName: qwen
+      vllm:
+        endpointDiscovery: {}
+        messagesRenderMode: auto
+        responsesRenderMode: auto
+  - type: precise-prefix-cache-producer
+    parameters:
+      speculativeIndexing: false
+      indexerConfig:
+        kvBlockIndexConfig:
+          enableMetrics: true
+      kvEventsConfig:
+        engineType: vllm
+        topicFilter: "kv@"
+        concurrency: 8
+        discoverPods: true
+        podDiscoveryConfig:
+          socketPort: 5556
+          replaySocketPort: 5559
+  - type: inflight-load-producer
+    parameters:
+      prefixMatchInfoProducerName: precise-prefix-cache-producer
+  - type: prefix-cache-affinity-filter
+    parameters:
+      prefixMatchInfoProducerName: precise-prefix-cache-producer
+      affinityThreshold: 0.80
+  - type: token-load-scorer
+
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: prefix-cache-affinity-filter
+      - pluginRef: token-load-scorer
+
+dataLayer:
+  injectDefaults: false
+  discovery:
+    endpoints:
+      pluginRef: file-discovery
+  sources:
+    - pluginRef: metrics-source
+      extractors:
+        - pluginRef: metrics-extractor
+    - pluginRef: endpoint-notification-source
+      extractors:
+        - pluginRef: precise-prefix-cache-producer
+```
+
+**Not deploy-ready without validation:** test EPP startup with explicit notification-source wiring (the producer also registers its dependency), token-producer rendering/discovery in standalone mode, model ID and actual block size/hash processing. In particular, do not hardcode the upstream 64-token block size without checking the hybrid cache groups. Verify /v1/chat/completions/render and any other relevant render routes on the actual vLLM version (enable scale-out when required) and the HTTP shim rewrites. Do not silently use inconsistent local tokenization for OpenAI/Anthropic-translated requests. Calibrate peakPrefillThroughput per §10.5; stock configuration may not normalize heterogeneous GPUs. Start with one EPP and disable speculative indexing for clean confirmed-residency tests; compare speculative indexing later.
+
+### 13.5 Verified tier weighting and affinity-filter interaction
+
+Source inspection confirms that v1.1.0's precise producer derives MatchBlocks from the indexer's WeightedScore, scaled into token units and rounded down with a small floating-point tolerance. It also exposes CachedBlockCount, ConfirmedCachedBlockCount and CachedBlocksByTier. The stock affinity filter evaluates MatchBlocks / TotalBlocks. Thus the GPU/CPU weighting is not discarded when using the optimized-baseline filter (as opposed to the older weighted scorer profile).
+
+Documented default indexer weights are GPU 1.0 and CPU 0.8, with the highest tier counted for overlapping residency; unverified tiers or speculative residency require separate checks. For an idealized contiguous prefix, the affinity score is approximately:
+
+```text
+affinity = (gpu_hit_tokens + 0.8 * cpu_only_hit_tokens) / prompt_tokens
+```
+
+Example for a 100k-token prompt: 20k GPU + 70k CPU-only yields 0.76; 60k GPU-only yields 0.60; 10k GPU-only yields 0.10. These are affinity scores, not final routing probabilities or measured latency. With affinityThreshold=0.80 the first endpoint may not enter the sticky set despite 90k reusable tokens. A complete CPU-only prefix is at the threshold in this idealized example. Benchmark affinityThreshold values 0.60, 0.70 and 0.80 rather than inventing unsupported mediumWeights fields or blindly reducing CPU weight. Lower thresholds can increase stickiness and hurt overloaded workers. The load gate and token-load scorer still determine eligibility and selection; EPP is not simply a max-cache-score picker.
+
+Pinned source: [producer weighted match construction](https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/requesthandling/dataproducer/preciseprefixcache/producer.go#L570-L607), [affinity filter ratio](https://github.com/llm-d/llm-d-router/blob/v1.1.0/pkg/epp/framework/plugins/scheduling/filter/prefixcacheaffinity/plugin.go#L414-L420), [indexer architecture](https://github.com/llm-d/llm-d/blob/main/docs/architecture/kv-management/kv-indexer.md).
+
+### 13.6 Validation and remaining blockers
+
+The v1.1.0 source verification establishes discovery and weighted scoring, **not** end-to-end hybrid Qwen CPU restoration. Full-attention group hits may overestimate usable cache if Gated DeltaNet state or other required checkpoints are missing. Preserve the hybrid MTP regression gate, start with blocks_per_chunk=1, and test divergence at chunk boundaries (vLLM issue #57159). Validate outputs and actual external restored tokens, not only advertised cache matches.
+
+1. Establish baseline on existing optimized approximate router; verify all three HTTP and metrics identities and resolve 70/30/0 imbalance.
+2. On one H200, force GPU eviction while preserving CPU cache; resend exact and partially divergent prefixes, compare external cache hits, load bytes/time, output correctness and TTFT.
+3. Enable native offload across the fleet only after host RAM and NUMA checks. Compare prompt-only and generated-block offloading independently.
+4. Upgrade a canary EPP to the pinned v1.1.0 image; test standalone rendering, event identity, topic filter, all three subscriptions, replay after disconnect, engine restart/clear and EPP restart. Confirm stale/incomplete indices cannot permanently create false affinity; retain fallback.
+5. Compare the 2x2 experiment: approximate/no CPU, approximate/CPU, precise/no CPU, precise/CPU. Use the same model, workload, arrival rate, prompt sizes, MTP and memory limits. Sweep affinity thresholds and measure p50/p95/p99 TTFT, TPOT, actual cached tokens by tier, prefix index predictions vs observed hits, queue depth, goodput and RAM pressure.
+6. Roll out only if precise CPU routing beats approximate CPU routing materially under representative agentic traffic. Track external_prefix_cache_hits_total / external_prefix_cache_queries_total, kv_offload_load_bytes_total, kv_offload_load_time_total, time_to_first_token_seconds and any available allocation failure metric (verify actual names via each engine's /metrics). Observe router indexing lag and errors, and test fallback to approximate/load-aware routing on stream loss.
+
+**Decision:** adopt local native CPU offload independently of precise routing, then add precise tier-aware indexing with per-replica private sockets once network, rendering and hybrid correctness gates pass. CPU offload extends reusable prefix capacity but does not proportionally expand active GPU decoding concurrency. The configuration remains a design candidate until tested in the actual deployment.
